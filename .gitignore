@@ -1,18 +1,29 @@
 
-# Virtual Environment
+# Python cache and virtual environments
 /venv/
+/.venv/
 __pycache__/
-*.pyc
+*.py[cod]
 
-# Operating System files
+# Operating system files
 .DS_Store
 Thumbs.db
 
-# Environment variables
+# Local environment and editor files
 .env
+.env.*
+.python-version
+.vscode/
+.idea/
 
-# Project-specific ignores
-logs/
-*.pth
-videos/
+# Training artifacts and generated outputs
+/logs/
+events.out.tfevents.*
+/videos/
 *.mp4
+*.pth
+*.pt
+*.ckpt
+*.onnx
+*.npy
+*.npz

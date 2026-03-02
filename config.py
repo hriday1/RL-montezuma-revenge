@@ -5,11 +5,14 @@ ENV_NAME = "ALE/MontezumaRevenge-v5"
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 SEED = 42
 
-# --- Critical Change for Testing ---
-# We are reducing this from 10 million to just 50,000 for a quick test run.
-# This will let us see if everything works without waiting for days.
-# Once you confirm it runs without errors, you can increase this back up.
-TOTAL_TIMESTEPS = 50_000
+# --- Performance Optimizations ---
+USE_TORCH_COMPILE = True  # Enable torch.compile for both CPU and CUDA
+TORCH_COMPILE_MODE = "default"  # Options: "default", "reduce-overhead", "max-autotune"
+
+# --- Training Duration ---
+# Start with a smaller number for testing, then scale up
+# For serious training, use 10_000_000 or more
+TOTAL_TIMESTEPS = 1_000_000  # Increased for better learning
 
 # --- PPO Hyperparameters (Tuned for 4GB VRAM) ---
 # Your CPU has to run these environments in parallel. 4 is a safe number for an i5.
@@ -42,7 +45,8 @@ PPO_LR = 1e-4
 RND_LR = 1e-4
 RND_OUTPUT_SIZE = 512
 FRAME_STACK = 4
-RND_UPDATE_PROPORTION = 0.25 # Use 25% of the collected data to train RND
+RND_UPDATE_PROPORTION = 0.25  # Use 25% of the collected data to train RND
+RND_INTRINSIC_COEF = 0.1  # Coefficient for intrinsic reward scaling
 
 # --- Logging and Saving ---
 LOG_DIR = "logs"

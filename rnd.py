@@ -53,7 +53,7 @@ class RND(nn.Module):
         Calculates the prediction error for a given batch of observations.
         This error is used as the intrinsic reward.
         """
-        next_obs_permuted = self._permute_obs(next_obs)
+        next_obs_permuted = self._permute_obs(next_obs) / 255.0  # Normalize pixel values
         target_features = self.target(next_obs_permuted)
         predictor_features = self.predictor(next_obs_permuted)
 
@@ -65,7 +65,7 @@ class RND(nn.Module):
         """
         Calculates the loss for the optimizer step.
         """
-        observations_permuted = self._permute_obs(observations)
+        observations_permuted = self._permute_obs(observations) / 255.0  # Normalize pixel values
         
         with torch.no_grad():
             target_features = self.target(observations_permuted)

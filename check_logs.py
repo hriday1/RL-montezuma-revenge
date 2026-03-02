@@ -4,7 +4,7 @@ import os
 import glob
 from tensorboard.backend.event_processing import event_accumulator
 
-LOG_DIR = "C:\Hriday\RL with montezuma's revenge\logs"
+LOG_DIR = "logs"
 
 def check_latest_log_file():
     """Finds the latest run and lists all scalar tags in its event file."""

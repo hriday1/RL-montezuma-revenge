@@ -5,3 +5,4 @@ numpy
 imageio
 tensorboard
 opencv-python
+psutil

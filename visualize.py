@@ -5,8 +5,8 @@ import os
 from tensorboard.backend.event_processing import event_accumulator
 
 # --- Configuration ---
-# You might need to change this to the specific run you want to visualize
-LOG_DIR = "C:\Hriday\RL with montezuma's revenge\logs"
+# Use relative path for cross-platform compatibility
+LOG_DIR = "logs"
 
 def plot_rewards(run_dir):
     """

@@ -50,7 +50,8 @@ def test_trained_model():
         with torch.no_grad():
             for _ in range(1000):
                 obs_tensor = torch.FloatTensor(obs).unsqueeze(0).to(config.DEVICE)
-                action, _, _, _ = agent.get_action_and_value(obs_tensor)
+                # Dual-value-head API returns 5 values — see ppo_agent.PPOAgent.
+                action, _, _, _, _ = agent.get_action_and_value(obs_tensor)
                 
                 obs, reward, terminated, truncated, _ = env.step(action.cpu().numpy()[0])
                 total_reward += reward

@@ -3,6 +3,7 @@ ale-py
 torch
 numpy
 imageio
+imageio-ffmpeg
 tensorboard
 opencv-python
 psutil

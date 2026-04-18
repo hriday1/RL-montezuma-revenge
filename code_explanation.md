@@ -1,128 +1,268 @@
 # Codebase Explanation
 
-This document provides an overview of the files in this project and their roles in implementing the RL agent for Montezuma's Revenge.
+This document describes the files in this project and their role in the
+PPO + RND (+ optional NGU) agent for Montezuma's Revenge. The architecture
+follows Burda et al. 2018 (*Exploration by Random Network Distillation*)
+and Badia et al. 2020 (*Never Give Up*). For the full diagnosis and
+research log, see [`RESEARCH_NOTES.md`](./RESEARCH_NOTES.md).
 
 ## `config.py`
 
-This file contains all the hyperparameters and configuration settings for the project. This includes:
+All hyperparameters live here. Key groups:
 
-- **General settings**: Environment name, device (CPU/GPU), and total training timesteps.
-- **PPO Hyperparameters**: Learning rate, number of environments, steps per rollout, discount factor (gamma), GAE lambda, and other PPO-specific values.
-- **RND Hyperparameters**: Output size of the RND network and the number of frames to stack.
-- **Logging and Saving**: Directories for logs and videos, and the path to save the trained model.
+- **General**: `ENV_NAME`, `DEVICE`, `SEED`, `TOTAL_TIMESTEPS`.
+- **PPO**: `NUM_ENVS`, `PPO_N_STEPS`, `PPO_BATCH_SIZE`,
+  `PPO_NUM_EPOCHS`, `PPO_GAE_LAMBDA`, `PPO_CLIP_COEF`,
+  `PPO_ENT_COEF` (`0.001` — RND paper default for Montezuma),
+  `PPO_VF_COEF`, `PPO_MAX_GRAD_NORM`, `PPO_LR`.
+- **Dual-discount stream**: `PPO_GAMMA_EXT = 0.999` (extrinsic, episodic),
+  `PPO_GAMMA_INT = 0.99` (intrinsic, non-episodic).
+  `EXT_COEF = 2.0`, `INT_COEF = 1.0` for advantage mixing.
+- **RND**: `RND_LR`, `RND_OUTPUT_SIZE`, `RND_UPDATE_PROPORTION = 0.25`,
+  `OBS_NORM_INIT_STEPS = 50` (random-agent steps used to seed the
+  observation normaliser before training begins).
+- **NGU episodic curiosity (optional)**: `USE_EPISODIC_CURIOSITY`,
+  `EPISODIC_MEMORY_SIZE`, `EPISODIC_K`, `EPISODIC_KERNEL_EPSILON`,
+  `EPISODIC_CLUSTER_DISTANCE`, `EPISODIC_MAX_SIMILARITY`,
+  `EPISODIC_RND_CAP`. All match Badia et al. 2020 §2.2 defaults.
+- **Logging / saving**: `LOG_DIR`, `VIDEO_DIR`, `MODEL_PATH`.
+
+Every non-obvious default has an inline citation pointing to the
+originating paper or reference implementation.
 
 ## `env_wrapper.py`
 
-This file provides a set of wrappers to preprocess the Atari environment. These wrappers are crucial for making the raw environment suitable for a deep RL agent. The key wrappers are:
+Atari preprocessing wrappers — same pipeline DeepMind has used since
+Mnih et al. 2015:
 
-- `NoopResetEnv`: Takes a random number of no-op actions at the start of each episode to introduce stochasticity.
-- `MaxAndSkipEnv`: Skips a specified number of frames and returns the maximum of the last two frames to reduce computational load.
-- `WarpFrame`: Resizes the game frames to 84x84 and converts them to grayscale.
-- `FrameStack`: Stacks consecutive frames to give the agent a sense of motion.
-- `make_env`: A function that combines all these wrappers to create the final environment.
+- `NoopResetEnv` — random no-ops at reset to add stochasticity.
+- `MaxAndSkipEnv` — frame skip = 4 with max-pool over the last two
+  frames (filters Atari's sprite flicker).
+- `WarpFrame` — 84 × 84 grayscale.
+- `FrameStack` — stacks 4 consecutive frames so the policy sees motion.
+- `make_env(env_id, frame_stack_k, seed)` assembles the full stack.
+
+The **policy** sees all 4 stacked frames. **RND** deliberately consumes
+only the latest frame (see `rnd.py`) — this is load-bearing, and matches
+the reference RND implementation.
 
 ## `ppo_agent.py`
 
-This file defines the neural network architecture for the PPO agent. It consists of:
+Dual-value-head actor-critic. The architectural change from Burda et al.
+2018 §3 that was added in this branch:
 
-- A shared convolutional neural network (CNN) base that processes the stacked frames.
-- An **actor** head that outputs the policy (a probability distribution over actions).
-- A **critic** head that outputs the value of the current state.
+- Shared convolutional trunk (3 conv layers + 1 FC, orthogonal init,
+  Appendix A.1).
+- **Actor head** → softmax over 18 Atari actions.
+- **Two critic heads**: `critic_ext` (extrinsic stream, γ = 0.999,
+  episodic) and `critic_int` (intrinsic stream, γ = 0.99, non-episodic).
+- `get_action_and_value(x)` returns `(action, log_prob, entropy,
+  value_ext, value_int)` — **5-tuple**. This is a breaking API change
+  vs the previous single-head version; any downstream code
+  (e.g. `test_model.py`) has been updated accordingly.
+- `get_value(x)` returns `(value_ext, value_int)`.
 
-This architecture allows the agent to learn both a policy and a value function efficiently.
+A single critic cannot represent both an extrinsic stream that must
+survive per-episode resets and an intrinsic stream that must *not*
+reset on `done`; splitting the head is how PPO + RND achieves long-
+horizon credit assignment on Montezuma.
 
 ## `rnd.py`
 
-This file implements the Random Network Distillation (RND) module, which is used to generate intrinsic rewards. The key components are:
+Random Network Distillation module (Burda et al. 2018). Changes vs the
+previous version:
 
-- A **target network**: A randomly initialized CNN with frozen weights.
-- A **predictor network**: A CNN that is trained to predict the output of the target network.
+- Takes `in_channels = 1`: RND consumes the **latest** grayscale frame
+  only, not the full 4-frame stack. Prediction error on the stack is
+  dominated by transient frame-stacking artefacts rather than genuine
+  state novelty — reference impl does the same.
+- **No internal `/255` division.** Observations arrive pre-normalised
+  by the caller (`train.py`) using a running-mean/std estimator clipped
+  to `[-5, 5]`, per §2.4 of the paper.
+- Target network: frozen random projection. Predictor network:
+  trainable, deeper FC head. `forward(x)` returns per-sample MSE
+  (intrinsic reward). `update(x)` returns the mean MSE (predictor loss).
 
-The prediction error between these two networks serves as the intrinsic reward. This reward is high for novel states and low for familiar states, encouraging the agent to explore.
+## `running_stats.py` (new)
+
+Welford-style `RunningMeanStd` + `RewardForwardFilter`, both verbatim
+ports from `openai/random-network-distillation`:
+
+- `RunningMeanStd(shape=())`: incremental mean/variance estimator used
+  for observation whitening and intrinsic-return variance.
+- `RewardForwardFilter(gamma)`: per-env exponentially-discounted
+  intrinsic-return estimate. Feeds the intrinsic `RunningMeanStd`
+  during post-rollout normalisation.
+
+These two classes fix the original bug where the code was subtracting
+the batch mean of intrinsic rewards — which makes half of all "novel"
+states *punishing* for the agent. The correct procedure (paper §2.4)
+never subtracts the mean; it divides the raw bonus by the running std
+of the discounted intrinsic returns.
+
+## `episodic_memory.py` (new, optional)
+
+Simplified NGU episodic novelty module (Badia et al. 2020 §2). Per-env
+ring buffer of frozen RND-target embeddings; k-NN pseudo-count with
+the inverse kernel `K(x, y) = c / (d² / d_m² + c)`. Combined with the
+lifelong RND bonus via Eq. (1):
+
+    r_i = r_episodic · clip(1 + r_lifelong, 1, L)
+
+Gated by `USE_EPISODIC_CURIOSITY`. The full NGU paper also trains a
+dedicated inverse-dynamics embedding; we reuse the frozen RND target
+instead to avoid an extra network on a 4 GB VRAM budget.
 
 ## `train.py`
 
-This is the main script that orchestrates the entire training process. It does the following:
+Main training loop, rewritten around the dual-stream pipeline:
 
-1.  **Initialization**: Sets up logging, seeding, and the vectorized environment.
-2.  **Agent and RND Setup**: Initializes the PPO agent, the RND module, and their respective optimizers.
-3.  **Training Loop**:
-    - Collects experience from the environment using the current policy.
-    - Computes intrinsic rewards using the RND module and combines them with the extrinsic (game) rewards.
-    - Computes advantages using Generalized Advantage Estimation (GAE).
-    - Updates the PPO agent's policy and value function.
-    - Updates the RND predictor network.
-    - Logs training progress to TensorBoard.
-    - Periodically saves videos of the agent's performance.
-4.  **Model Saving**: Saves the trained agent's model at the end of training.
+1. **Init**: seeds, env, agent, RND, optimizers (fused Adam on CUDA,
+   standard Adam otherwise), `obs_rms`, `rff_int`, `int_reward_rms`,
+   optional `episodic_memory`.
+2. **Observation normaliser seeding** — 50 random-agent steps populate
+   `obs_rms` with realistic pixel statistics before the first RND
+   forward pass (§2.4). Without this, initial RND loss is dominated by
+   raw pixel-value differences rather than state novelty.
+3. **Rollout loop** (`PPO_N_STEPS` steps × `NUM_ENVS` envs):
+   - Policy step → `(action, logprob, v_ext, v_int)`.
+   - Extract latest frame → `obs_rms.update(...)` → whiten → RND bonus.
+   - Store the *raw* bonus (normalised after the rollout) plus, if
+     enabled, the per-step NGU episodic multiplier.
+   - Per-env episodic memory reset on `done`.
+4. **Post-rollout intrinsic normalisation**:
+   - Feed raw bonuses through `RewardForwardFilter` one timestep at a
+     time (preserves exponential-discount order).
+   - Update `int_reward_rms` from the filtered returns.
+   - Divide raw bonus by `sqrt(int_reward_rms.var)`. If episodic is on,
+     combine via NGU Eq. (1).
+5. **Two independent GAE passes**:
+   - Extrinsic: `γ = 0.999`, respects `done` masks.
+   - Intrinsic: `γ = 0.99`, **ignores** `done` (novelty persists across
+     episode resets). This matches the RND reference impl
+     (`nextnew = 0.0  # No dones for intrinsic reward`).
+6. **PPO update**: combined advantage `EXT_COEF · A_ext + INT_COEF ·
+   A_int`, two independent value losses `v_loss = v_loss_ext + v_loss_int`,
+   clip-objective policy loss, entropy bonus. RND predictor trained on
+   `RND_UPDATE_PROPORTION = 0.25` of the rollout.
+7. **Checkpoint**: strips the `_orig_mod.` prefix that `torch.compile`
+   adds, so saved weights load cleanly into an uncompiled `PPOAgent`.
 
-## `visualize.py`: Visualizing Training Progress
+All rollout-buffer tensors are fp32 (not fp16 under AMP). PPO's ratio
+and advantage arithmetic is too numerically sensitive for half-precision.
 
-The `visualize.py` script is a tool for visualizing the agent's training progress by plotting the data logged during training. It is **not** for watching the agent play. Here’s a detailed breakdown of how it works:
+## `test_model.py`
 
-1.  **Finds the Latest Training Run**: The script automatically searches the `logs` directory to find the most recent training run based on the folder's modification time. This means you don't have to manually specify which log file to use.
+Loads `MODEL_PATH` and rolls out the (eval-mode) policy for 1 000 steps.
+Updated for the 5-tuple API:
 
-2.  **Loads TensorBoard Data**: It uses the `event_accumulator` from TensorBoard to load the scalar data from the event files (`.tfevents`). These files are where all the training metrics are stored.
+```python
+action, _, _, _, _ = agent.get_action_and_value(obs_tensor)
+```
 
-3.  **Extracts Episodic Return**: The script specifically looks for the `charts/episodic_return` data, which represents the total score the agent achieved in each episode.
+## `visualize.py`
 
-4.  **Plots the Graph**: Using `matplotlib`, it creates a line plot of the episodic return against the training steps. This plot is then displayed on the screen, allowing you to see how the agent's performance improved over the course of the training.
+Plots `charts/episodic_return` from the latest run in `logs/` using
+TensorBoard's `event_accumulator`. Read-only — not for live rollouts.
 
-## Understanding the Training Graphs
+## Understanding the Tensorboard graphs
 
-The `train.py` script logs several important metrics to TensorBoard, which gives you a comprehensive view of the training process. You can view all of these graphs by running `tensorboard --logdir=logs` in your terminal. Here is a detailed explanation of each graph:
+Run `tensorboard --logdir logs` and drag these onto the dashboard.
+Suggested smoothing ≈ 0.6.
 
-### 1. `charts/episodic_return` (The Most Important Graph)
+### Primary learning signals
 
-*   **What it shows**: This graph shows the total reward (or score) the agent received in each full episode of the game. It is the most direct measure of how well the agent is learning to play.
-*   **How to interpret it**:
-    *   **Upward Trend**: An increasing trend means the agent is getting better at the game and achieving higher scores.
-    *   **Plateau**: If the graph flattens out, it might mean the agent has reached its peak performance with the current hyperparameters.
-    *   **High Variance**: It's normal to see a lot of fluctuation, especially early on. This is because the agent is still exploring and trying different strategies.
-*   **What you want to see**: A steady, upward trend that shows the agent is consistently improving.
+#### `charts/episodic_return`
+The headline. Flat at 0 is expected for 100 k–2 M steps; a single jump
+to 100 means the agent reached the key. Jumps to 400 = room 2.
+In the full **5 M-step run**, first 100 appeared at step 169 k, the
+first 400 at 2.65 M, and the non-zero hit rate climbed from 0 %
+(steps 0–2.5 M) → 5.5 % (2.5 M–3 M, first breakthrough) → 58.8 % →
+62.9 % → **89.4 %** (4 M–4.5 M) → 82.5 % (4.5 M–5 M). Best return
+500, 276 episodes scored ≥ 400. See
+[`RESEARCH_NOTES.md`](./RESEARCH_NOTES.md) §3 for the full bucketed
+table.
 
-### 2. `losses/value_loss` (The Critic's Report Card)
+#### `charts/episodic_length`
+Proxy for *not dying*. In the 5 M run this grew from a p50 of
+274 frames (first 500 k steps) to **3 573 frames** (4.5 M–5 M
+bucket), with a **max of 27 000 frames** — the agent is routinely
+surviving the full environment time-limit by end of training. A
+strong indicator of learning even when `episodic_return` is still 0.
 
-*   **What it shows**: This is the loss for the "critic" part of the PPO agent. The critic's job is to estimate the value of being in a particular state (i.e., how good is the current situation?).
-*   **How to interpret it**:
-    *   **Downward Trend**: This loss should generally decrease over time, which means the critic is getting better at predicting the future rewards.
-    *   **Spikes**: Occasional spikes are normal, but if the loss is consistently high or jumping around wildly, it could be a sign of training instability.
-*   **What you want to see**: A decreasing trend that stabilizes at a low value.
+### Exploration health
 
-### 3. `losses/policy_loss` (The Actor's Adjustment)
+#### `rewards/int_reward_rms_var`
+Variance of the intrinsic-return normaliser. **Must stay > 0**. The
+pre-fix code had a broken zero-mean normaliser that made this scalar
+flat at 0 (and half the intrinsic rewards negative). In the 5 M run
+this stayed in the 2 e-5 to 7 e-4 range throughout — never flatlined
+at zero, confirming the normaliser fix held all the way through.
 
-*   **What it shows**: This is the loss for the "actor" part of the agent, which is responsible for choosing actions. This loss indicates how much the policy is being updated.
-*   **How to interpret it**:
-    *   **Stable Values**: Unlike other losses, you don't necessarily want this to go to zero. If it's too high, it means the policy is changing too drastically, which can lead to instability. If it's too low, the agent might not be learning enough.
-*   **What you want to see**: A relatively stable value that isn't fluctuating wildly.
+#### `rewards/intrinsic_mean_norm`
+The normalised curiosity bonus actually delivered to the critic.
+Should be small (≈ 0.005–0.1) but non-zero. Drops naturally as RND
+learns the visited state distribution.
 
-### 4. `losses/entropy` (The Exploration Gauge)
+#### `rewards/obs_rms_mean`
+Mean pixel value tracked by the observation normaliser. Essentially
+constant — sanity check that `obs_rms` is being updated.
 
-*   **What it shows**: Entropy is a measure of how random the agent's actions are.
-*   **How to interpret it**:
-    *   **High Entropy**: At the beginning of training, you want to see high entropy. This means the agent is trying out many different actions and exploring the game.
-    *   **Decreasing Entropy**: As the agent learns a good strategy, the entropy should naturally decrease, meaning the agent is becoming more confident in its actions.
-*   **What you want to see**: A high value at the start that gradually decreases over time.
+### Losses
 
-### 5. `losses/rnd_loss` (The Novelty Bonus)
+#### `losses/rnd_loss`
+Predictor MSE. Must trend *down* (predictor fitting the distribution)
+but never hit zero (dead novelty). In the 5 M run: start ≈ 1.1 e-3,
+end ≈ 3–4 e-5 — **roughly 30× reduction** over the run, bottoming
+out in the intended range (not pinned at zero).
 
-*   **What it shows**: This is the loss for the Random Network Distillation (RND) module. This loss is high when the agent encounters a new, unfamiliar state and low for states it has seen many times.
-*   **How to interpret it**:
-    *   **High Loss**: A high RND loss means the agent is exploring new parts of the game, which is good.
-    *   **Decreasing Loss**: As the agent explores more of the game, this loss will naturally go down as fewer states are "novel."
-*   **What you want to see**: A generally decreasing trend, with spikes whenever the agent discovers a new area.
+#### `losses/value_loss_ext`, `losses/value_loss_int`
+**Two separate lines** — one per critic head. `value_loss_ext` will
+spike sharply the moment extrinsic reward first appears (critic chasing
+the newly non-zero return). In the 5 M run it peaked at **2 999**
+around step 2.65 M (the 400-return room-2 discovery) and then settled
+as the critic converged on the new higher-value distribution.
 
-### 6. `charts/SPS` (The Speedometer)
+#### `losses/policy_loss`
+Clipped PPO objective. Hovers around 0 ± small noise. Large sustained
+magnitudes indicate the ratio is saturating the clip — the clip coef,
+learning rate, or entropy coef may need attention.
 
-*   **What it shows**: This graph shows the training speed in **S**teps **P**er **S**econd.
-*   **How to interpret it**: This is a measure of how efficiently your computer is running the training code. A higher number is better. This is useful for estimating how long the training will take.
+#### `losses/entropy`
+At initialisation: `ln 18 ≈ 2.89` (max entropy over 18 Atari actions).
+Should stay above ~1.0 for at least the first several M steps. In the
+empirical run it crashed to **0.386** at step 884 k (near-deterministic
+policy) but recovered to 2.085 four updates later — an acceptable,
+self-correcting perturbation. A sustained dip below 0.5 lasting many
+updates would mean the policy has collapsed.
 
-## How to Know When Training is Complete
+### Advantage diagnostics
 
-1.  **Console Output**: The `train.py` script will print "Model saved to montezuma_agent.pth" to the console when the training has finished.
-2.  **Process Termination**: The Python process running the `train.py` script will exit upon completion.
-3.  **TensorBoard Logs**: The graphs in TensorBoard will stop updating once the training is complete.
+#### `advantages/ext_adv_mean`, `advantages/int_adv_mean`
+Per-stream GAE means. The intrinsic advantage is usually small and
+slightly positive; the extrinsic advantage is near zero early and
+spikes when extrinsic reward is discovered. Large sustained negative
+values on either indicate the corresponding critic has over-fit.
+
+### Throughput
+
+#### `charts/SPS`
+Steps per second. Hardware-dependent. Watch for degradation — in the
+empirical run SPS drifted 232 → 86 due to CPU thermal throttling over
+a long uninterrupted run. If it stabilises below ~100 on this hardware,
+consider pausing/cooling or dropping `NUM_ENVS`.
+
+## Knowing when training is complete
+
+1. Console prints `Model saved to montezuma_agent.pth`.
+2. The `train.py` process exits cleanly.
+3. TensorBoard scalars stop updating.
+
+Early Ctrl-C will **not** save a checkpoint — the save is at the very
+end of training. Add a mid-training save hook if you plan to kill runs
+manually.
 
 ## `requirements.txt`
 
-This file lists the Python dependencies required to run the project. You can install them using `pip install -r requirements.txt`.
+Python deps. Install with `pip install -r requirements.txt` inside a
+venv. See `README.md` for full setup.

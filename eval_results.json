@@ -1,0 +1,13 @@
+{
+  "eval_steps": 20000,
+  "episodes": 2,
+  "mean_return": 100.0,
+  "max_return": 100.0,
+  "nonzero_episodes": 2,
+  "hit_rate": 1.0,
+  "return_counts": {
+    "100": 2
+  },
+  "video_path": "videos/test_rollout.mp4",
+  "checkpoint": "montezuma_agent.pth"
+}

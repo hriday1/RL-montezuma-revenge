@@ -354,7 +354,193 @@ Do NOT try count-based pseudo-counts (Bellemare et al. 2016) as a follow-up
 — it is strictly dominated by RND + episodic curiosity and adds an extra
 density model to maintain.
 
-## 6. Key references
+## 6. Apr 27–28, 2026: reproduction attempt and corrected understanding
+
+The headline numbers in §3 ("first key at 169 k", "second room at 2 M") were
+read more optimistically than the raw tensorboard data supports. Trying to
+reproduce those results from this branch surfaced two distinct problems —
+one in the code, one in our framing — that this section records so future
+readers don't repeat the same mistakes.
+
+### 6.1 The committed train.py is not the train.py that produced the §3 results
+
+Auditing the actual tensorboard event files in `logs/` against what each
+git commit's `train.py` would emit:
+
+- The "best" prior run `ALE_MontezumaRevenge-v5__1775897231` (first nonzero
+  return at step **58 200**, three reward events in 3.6 M steps, max return
+  100) emits **19 distinct scalar tags** including `losses/value_loss`
+  (single value head), `exploration/intrinsic_raw_*`,
+  `exploration/novel_state_fraction`, `system/mps_memory_used_gb`.
+- The 10 M run `__1775918125` (first reward at step **1 828 512**, one
+  reward event total) emits **26 tags** including dual-head losses named
+  `losses/extrinsic_value_loss` / `losses/intrinsic_value_loss`,
+  `policy/entropy_coef` (so the entropy coef was being **logged per update**,
+  i.e. scheduled), `rewards/intrinsic_weighted_mean`,
+  `values/extrinsic_mean` / `values/intrinsic_mean`,
+  `exploration/rnd_obs_running_std_mean`.
+- The third 10 M run `__1775997878` (zero reward events) emits the same
+  26-tag schema as `__1775918125`.
+- The current `HEAD` `train.py` (commit `3a89a64`, "Fix PPO+RND") emits
+  **15 tags** with renamed losses (`losses/value_loss_ext` /
+  `losses/value_loss_int`), no `policy/entropy_coef` tag, no `exploration/*`
+  metrics, no `values/*` metrics. The schema does not match any successful
+  run.
+
+The successful runs are dated **2026-04-11**; the squash-merge "Fix PPO+RND"
+commit on this branch is dated **2026-04-14**. The Apr 11 working tree was
+uncommitted code that was refactored before being squashed, and the squash
+dropped at least three things that mattered:
+
+1. **Annealed entropy coefficient.** The Apr 11 train.py interpolated
+   `ent_coef_now = PPO_ENT_COEF_FINAL + frac * (PPO_ENT_COEF − PPO_ENT_COEF_FINAL)`
+   from `0.01` at the start of training down to `0.001` by the end. The
+   squashed HEAD version uses a **constant** `PPO_ENT_COEF = 0.001` — the
+   *final* value applied from step 0. With a 0.001 coefficient at step 0
+   the entropy regulariser is too weak to oppose the first few PPO updates'
+   policy gradients, and entropy collapses from ~ln(18)=2.89 to ~1e-6
+   inside ~10 000 steps. Once collapsed it does not recover. This explains
+   the "every recent run dies in ~140-frame loops" symptom.
+2. **Recurrent (LSTM) policy.** The Apr 11 `ppo_agent.py` includes
+   `nn.LSTM(512, 256)` between the CNN trunk and the actor / value heads,
+   with explicit episode-start handling for hidden-state resets. The
+   squashed HEAD `ppo_agent.py` is feedforward (no LSTM). For Montezuma the
+   recurrent state matters — frame stack (4 frames) cannot carry "I picked
+   up the key 800 frames ago" across episode-internal credit assignment.
+3. **Logging.** `policy/entropy_coef`, `exploration/intrinsic_raw_*`,
+   `exploration/rnd_obs_running_std_mean`,
+   `exploration/novel_state_fraction`, `exploration/unique_actions`,
+   `values/extrinsic_mean`, `values/intrinsic_mean` are all gone. The
+   missing `policy/entropy_coef` line is exactly what would have made the
+   entropy-schedule regression visible in tensorboard.
+
+The original Apr 11 source for these files is recoverable as **dangling
+git objects** in the local repo's `.git/objects`. (They are not on GitHub —
+clones don't fetch dangling objects.) `git fsck --lost-found --no-reflogs`
+turns up six dangling trees with two distinct working-tree snapshots:
+
+- **Set A** (the one that produced the 26-tag dual-head schema, i.e. matches
+  `__1775918125` and `__1775997878`):
+  - `train.py` blob `21b01fc5f692045c377d52c4b37f63a1ad2778cd` (480 lines)
+  - `config.py` blob `2d779123760fb04e100c0dd262021abbe8958b6e` (90 lines,
+    env-var driven, `PPO_ENT_COEF=0.01`, `PPO_ENT_COEF_FINAL=0.001`,
+    `RECURRENT_HIDDEN_SIZE=256`, `NUM_ENVS=8` on Apple Silicon,
+    `TOTAL_TIMESTEPS=10_000_000`)
+  - `ppo_agent.py` blob `3bf345bcc7d6c9a99dba7e60901e44be366609cd`
+    (123 lines, recurrent LSTM)
+  - `rnd.py` blob `ba49fcd215bebf44805c294fd5632cd9bf7f2c3b`
+  - `env_wrapper.py` blob `ac95265de5ebae2c74ad36f927e75c90dcc990fb`
+- **Set B**: byte-identical to commit `4927780` (Mar 2 2026), older
+  single-value-head version. Closer to the 19-tag run `__1775897231` but
+  not an exact match — that intermediate version is genuinely lost.
+
+`git cat-file -p <blob> > <file>` recovers each. The current branch is
+running with Set A reinstalled (with `episodic_memory.py` and
+`running_stats.py` removed since Set A doesn't import them).
+
+### 6.2 The §3 success was thinner than it reads
+
+The §3 narrative reads as "the fix made the agent learn to play"; the raw
+log data says something more modest. Across the three big prior runs that
+used the Set A code:
+
+| Run | Steps | Episodes | Nonzero-return episodes | Max return | First reward at step |
+|-----|------:|---------:|------------------------:|-----------:|---------------------:|
+| `__1775897231` | 3.6 M | 6 008 | **3** | 100 | 58 200 |
+| `__1775918125` | 10 M  | 7 646 | **1** | 100 | 1 828 512 |
+| `__1775997878` | 10 M  | 20 587 | **0** | — | — |
+
+So with the same code, three independent runs produced 3, 1, and 0 reward
+events respectively. Even the "successful" runs only ever scored **100**
+(the first key) — none ever opened the first door (which would be a return
+of 400) or reached room 2 by score. The "second room at 2 M" observation
+in §3 is based on episode length (`__1775918125` had ep_len ≈ 88 000 at
+step 1.83 M, consistent with surviving past the initial death points), not
+on score. None of the runs accumulated the door reward.
+
+In other words: **even on the working code, RND with 8 parallel envs over
+10 M steps is roughly a 1-in-3 coin flip on whether the agent ever scores
+a single point**, and the conditional outcome is "find the key once, never
+again, never the door". That's a substantial caveat the §3 narrative
+glosses.
+
+### 6.3 Reproduction run on this branch (Apr 27–28, started after Set A restore)
+
+After restoring Set A and launching on MPS (`NUM_ENVS=8`, `TOTAL_TIMESTEPS=10M`,
+`PPO_ENT_COEF` annealed 0.01 → 0.001):
+
+- Entropy at step 10 k: **2.859** (matches `__1775918125`'s 2.844 — fix
+  worked, no collapse).
+- At step 2 M: still healthy (entropy 2.52, ~16/18 actions in use,
+  intrinsic value loss back to ~0.03 from a 23.6 peak).
+- Throughput: ~700 SPS across 8 envs — ~2× the HEAD-code rate at
+  `NUM_ENVS=4`.
+- `rewards/extrinsic_mean` over **2 055 rollouts**: zero nonzero events.
+  `exploration/nonzero_extrinsic_fraction`: zero nonzero events. The agent
+  has not yet collected a single +1 reward in any timestep across any of
+  the 8 envs.
+- Episode length over the last 100 episodes: median 1 594, max 4 294, mean
+  1 763. Compare to `__1775918125` at step ≈1.83 M which had a single
+  88 000-frame episode immediately preceding its first reward. Our
+  exploration is shorter-lived.
+
+This run is currently tracking the failure-quadrant `__1775997878` more
+than the success-quadrant `__1775918125`. Same code, different
+randomness — likely root cause is small `NUM_ENVS` × MPS reduction
+non-determinism × unlucky early-policy basin.
+
+### 6.4 Glossary clarifications (so future readers don't repeat our mix-ups)
+
+- **"Step"** in `global_step` and the SPS metric counts **agent decisions
+  summed across all parallel envs** (`global_step += NUM_ENVS` per env
+  step). It does **not** count emulator frames.
+- **"Frame"** in the RND paper and most RL literature means **emulator
+  frame** (one Atari screen update at 60 Hz). With our `frame_skip = 4`
+  ([env_wrapper.py:130](env_wrapper.py:130) `MaxAndSkipEnv(env, skip=4)`)
+  one agent step = 4 emulator frames. So `global_step = 2 000 000` ≈
+  8 million emulator frames. Burda et al. 2018's **1.97 billion frames**
+  ≈ 493 million agent decisions per game.
+- **"128 parallel actors"** in the RND paper means 128 independent ALE
+  emulators stepping in lockstep, each contributing transitions to one
+  shared PPO rollout buffer. The wall-clock benefit is throughput; the
+  *exploration* benefit is that 128 independent stochastic action streams
+  give 128× more chances per second for *some* env to stumble into a
+  rare event like reaching the key. With `NUM_ENVS=8` we have 16× fewer
+  such tries per second.
+- **`ep_len`** is a measurement, not a setting. It counts the number of
+  agent decisions before the episode terminated (death / level clear /
+  max-steps cap). To raise `ep_len` from ~1 500 to ~88 000 the policy
+  has to *actually play better* — survive longer in Room 1 by dodging the
+  skull and timing platforms. Our policy currently dies after 800–2 000
+  frames per life; it is not bumping into a length cap.
+- **`SEED`** is one integer (`42`) wired into Python `random`,
+  `numpy.random`, `torch.manual_seed`, and the env's RNG. In theory it
+  makes runs reproducible; in practice MPS / GPU non-determinism (parallel
+  reductions, fast-math intrinsics) and ALE sticky-action stochasticity
+  cause two seed-42 runs to diverge after a few thousand steps. This is
+  why three runs of the Set A code produced 3, 1, and 0 reward events.
+
+### 6.5 If reproducing from a fresh checkout
+
+The committed `HEAD` of this branch will not reproduce §3. To reproduce:
+
+1. Clone the repo locally (not just from GitHub — `git fsck` doesn't see
+   pushed-only state, and the dangling objects are not pushed).
+2. Run `git fsck --lost-found --no-reflogs` and identify the Set A blobs
+   listed in §6.1.
+3. `git cat-file -p <train.py blob> > train.py` (and similarly for
+   `config.py`, `ppo_agent.py`, `rnd.py`, `env_wrapper.py`).
+4. Delete `episodic_memory.py` and `running_stats.py` (Set A predates
+   their addition and does not import them).
+5. Run `python train.py` — defaults pick MPS on Apple Silicon with
+   `NUM_ENVS=8` and the annealed entropy schedule.
+
+Even with this exact restore, expect roughly a **1-in-3** chance of any
+nonzero return inside 10 M steps. To raise the odds materially the right
+move is `NUM_ENVS = 32` or higher (subject to RAM), longer training, or
+multiple seeds in parallel.
+
+## 7. Key references
 
 - Burda, Edwards, Storkey, Klimov. *Exploration by Random Network
   Distillation.* ICLR 2019. [arXiv:1810.12894](https://arxiv.org/abs/1810.12894).

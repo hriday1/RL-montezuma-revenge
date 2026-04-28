@@ -1,42 +1,18 @@
-"""
-Random Network Distillation module.
-
-Reference:
-    Burda et al., "Exploration by Random Network Distillation", 2018
-    (arXiv:1810.12894). See §2 for the target/predictor setup and §2.4 for the
-    critical observation-normalisation / intrinsic-reward-normalisation details.
-
-Architectural notes (all from Burda et al. 2018 §2.4 and Appendix A.2):
-    * RND sees a SINGLE grayscale frame (1×84×84), not the 4-stack the policy
-      sees. The motivation is that the reward should reflect per-state novelty,
-      not trajectory novelty; using stacked frames causes the predictor loss to
-      spike at every episode reset because the stack contents change.
-    * Observations are *pre-normalised* (running mean/std, clipped to [-5, 5])
-      by the caller before being handed to `forward`/`update`. Dividing raw
-      uint8 pixels by 255 is NOT sufficient — the random target network would
-      otherwise output wildly different scales depending on the room layout.
-    * The predictor is a deeper network than the target (three extra FC layers)
-      to give it capacity to *fit* the random target, per the reference impl.
-"""
-
 import torch
 import torch.nn as nn
 
-
 class RND(nn.Module):
-    """Random Network Distillation target + predictor pair.
-
-    Expects pre-normalised single-frame observations of shape ``(N, 1, 84, 84)``.
-    The caller (train.py) is responsible for cropping the 4-stack down to the
-    latest frame and whitening it with a running mean/std.
     """
-
-    def __init__(self, output_size: int = 512, in_channels: int = 1):
+    Random Network Distillation (RND) module.
+    Generates an intrinsic reward based on the novelty of the state.
+    """
+    def __init__(self, input_size, output_size=512):
         super(RND, self).__init__()
+        # The observation space shape from gym is (H, W, C)
+        # PyTorch Conv2d expects (N, C, H, W)
+        in_channels = input_size[2]
 
-        # --- Target network (random, frozen) ---
-        # Conv arch matches Burda et al. 2018 Appendix A.1 (same as the policy
-        # conv trunk) except the input is 1-channel instead of 4-channel.
+        # The target network is randomly initialized and its weights are frozen.
         self.target = nn.Sequential(
             nn.Conv2d(in_channels=in_channels, out_channels=32, kernel_size=8, stride=4),
             nn.LeakyReLU(),
@@ -45,12 +21,10 @@ class RND(nn.Module):
             nn.Conv2d(in_channels=64, out_channels=64, kernel_size=3, stride=1),
             nn.LeakyReLU(),
             nn.Flatten(),
-            nn.Linear(64 * 7 * 7, output_size),
+            nn.Linear(64 * 7 * 7, output_size)
         )
 
-        # --- Predictor network (trained) ---
-        # The predictor has extra FC capacity vs. the target (Burda et al. 2018
-        # Appendix A.1) so it can actually fit the random projection.
+        # The predictor network is trained to predict the output of the target network.
         self.predictor = nn.Sequential(
             nn.Conv2d(in_channels=in_channels, out_channels=32, kernel_size=8, stride=4),
             nn.LeakyReLU(),
@@ -63,46 +37,61 @@ class RND(nn.Module):
             nn.ReLU(),
             nn.Linear(512, 512),
             nn.ReLU(),
-            nn.Linear(512, output_size),
+            nn.Linear(512, output_size)
         )
 
-        # Freeze the target network parameters — the whole point of RND is that
-        # the target is a fixed, random mapping (Burda et al. 2018 §2).
+        # Freeze the target network parameters
         for param in self.target.parameters():
             param.requires_grad = False
 
-    def forward(self, next_obs: torch.Tensor) -> torch.Tensor:
-        """Return per-sample prediction MSE (the raw intrinsic-reward signal).
+    def _permute_obs(self, obs):
+        # (N, H, W, C) -> (N, C, H, W)
+        return obs.permute(0, 3, 1, 2).contiguous().float()
 
-        Args:
-            next_obs: pre-normalised observations, shape ``(N, 1, 84, 84)``.
-                Already whitened + clipped to [-5, 5] by the caller.
+    def _prepare_stats(self, stats, reference):
+        if stats is None:
+            return None
+        if not torch.is_tensor(stats):
+            stats = torch.as_tensor(stats, device=reference.device, dtype=reference.dtype)
+        else:
+            stats = stats.to(device=reference.device, dtype=reference.dtype)
+        if stats.dim() == 3:
+            stats = stats.permute(2, 0, 1).unsqueeze(0)
+        return stats
 
-        Returns:
-            1-D tensor of shape ``(N,)`` with the predictor's squared error on
-            each sample. This is the raw RND bonus (further normalised via
-            `RewardForwardFilter` in train.py before entering advantage calc).
+    def _preprocess_obs(self, obs, obs_mean=None, obs_std=None, clip=5.0):
+        processed = self._permute_obs(obs) / 255.0
+        if obs_mean is not None and obs_std is not None:
+            mean = self._prepare_stats(obs_mean, processed)
+            std = self._prepare_stats(obs_std, processed).clamp_min(1e-6)
+            processed = (processed - mean) / std
+            if clip is not None:
+                processed = processed.clamp(-clip, clip)
+        return processed
+
+    def forward(self, next_obs, obs_mean=None, obs_std=None, clip=5.0):
         """
-        target_features = self.target(next_obs)
-        predictor_features = self.predictor(next_obs)
-        # Per-sample MSE → one scalar per state — Burda et al. 2018 Eq. (1).
+        Calculates the prediction error for a given batch of observations.
+        This error is used as the intrinsic reward.
+        """
+        next_obs_permuted = self._preprocess_obs(next_obs, obs_mean=obs_mean, obs_std=obs_std, clip=clip)
+        target_features = self.target(next_obs_permuted)
+        predictor_features = self.predictor(next_obs_permuted)
+
+        # The intrinsic reward is the mean squared error between the target and predictor.
         intrinsic_reward = (target_features - predictor_features).pow(2).mean(dim=1)
         return intrinsic_reward
 
-    def update(self, observations: torch.Tensor) -> torch.Tensor:
-        """Return the scalar predictor-training loss.
-
-        Args:
-            observations: pre-normalised observations, shape ``(N, 1, 84, 84)``.
-
-        Returns:
-            0-D tensor with the MSE loss used to fit the predictor to the
-            (frozen) random target. Note this is ``mse_loss`` across *all*
-            elements — identical to Burda et al.'s implementation, which is a
-            mean over both the batch and the feature dimension.
+    def update(self, observations, obs_mean=None, obs_std=None, clip=5.0):
         """
+        Calculates the loss for the optimizer step.
+        """
+        observations_permuted = self._preprocess_obs(observations, obs_mean=obs_mean, obs_std=obs_std, clip=clip)
+        
         with torch.no_grad():
-            target_features = self.target(observations)
-        predictor_features = self.predictor(observations)
+            target_features = self.target(observations_permuted)
+        
+        predictor_features = self.predictor(observations_permuted)
+        
         loss = nn.functional.mse_loss(predictor_features, target_features)
         return loss

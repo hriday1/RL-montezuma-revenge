@@ -1,7 +1,11 @@
 import gymnasium as gym
 import numpy as np
 import cv2
+import ale_py
 from collections import deque
+
+if hasattr(gym, "register_envs"):
+    gym.register_envs(ale_py)
 
 # --- Wrapper 1: NoopResetEnv ---
 # Runs a random number of no-op actions at the start of each episode
@@ -114,11 +118,11 @@ def make_env(env_id, frame_stack_k, seed, video_dir=None):
     def thunk():
         # If video_dir is provided, add the RecordVideo wrapper
         if video_dir:
-            env = gym.make(env_id, render_mode="rgb_array")
+            env = gym.make(env_id, render_mode="rgb_array", frameskip=1)
             # Record every 50 episodes, and name files with the seed
             env = gym.wrappers.RecordVideo(env, video_dir, episode_trigger=lambda x: x % 50 == 0, name_prefix=f"seed-{seed}")
         else:
-            env = gym.make(env_id)
+            env = gym.make(env_id, frameskip=1)
         
         env = gym.wrappers.RecordEpisodeStatistics(env)
         # Apply the chain of wrappers

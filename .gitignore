@@ -16,6 +16,9 @@ Thumbs.db
 .vscode/
 .idea/
 
+# Local backup directories from in-place file swaps
+/_pre_*_backup/
+
 # Training artifacts and generated outputs
 /logs/
 events.out.tfevents.*

@@ -84,6 +84,18 @@ RND_UPDATE_PROPORTION = 0.25  # Use 25% of the collected data to train RND
 RND_INTRINSIC_COEF = 0.1  # Coefficient for intrinsic reward scaling
 RND_OBS_NORM_CLIP = 5.0
 
+# --- NGU-style Episodic Curiosity ---
+# Disabled by default: validate PPO+RND first, then enable with
+# USE_EPISODIC_CURIOSITY=true for harder exploration runs.
+USE_EPISODIC_CURIOSITY = _env_bool("USE_EPISODIC_CURIOSITY", False)
+EPISODIC_MEMORY_SIZE = _env_int("EPISODIC_MEMORY_SIZE", 10_000)
+EPISODIC_K = _env_int("EPISODIC_K", 10)
+EPISODIC_KERNEL_EPSILON = float(os.getenv("EPISODIC_KERNEL_EPSILON", 1e-4))
+EPISODIC_CLUSTER_DISTANCE = float(os.getenv("EPISODIC_CLUSTER_DISTANCE", 0.008))
+EPISODIC_MAX_SIMILARITY = float(os.getenv("EPISODIC_MAX_SIMILARITY", 8.0))
+EPISODIC_REWARD_CAP = float(os.getenv("EPISODIC_REWARD_CAP", 5.0))
+EPISODIC_RND_CAP = float(os.getenv("EPISODIC_RND_CAP", 5.0))
+
 # --- Logging and Saving ---
 LOG_DIR = "logs"
 VIDEO_DIR = "videos"

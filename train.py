@@ -26,6 +26,7 @@ import ale_py
 # --- Import project files ---
 import config
 from env_wrapper import make_env
+from episodic_memory import EpisodicMemory
 from rnd import RND
 from ppo_agent import PPOAgent
 
@@ -154,6 +155,19 @@ if __name__ == "__main__":
 
     intrinsic_reward_rms = RunningMeanStd()
     rnd_obs_rms = RunningMeanStd(shape=envs.single_observation_space.shape)
+    episodic_memory = None
+    if config.USE_EPISODIC_CURIOSITY:
+        episodic_memory = EpisodicMemory(
+            num_envs=config.NUM_ENVS,
+            embedding_dim=config.RND_OUTPUT_SIZE,
+            capacity=config.EPISODIC_MEMORY_SIZE,
+            k=config.EPISODIC_K,
+            kernel_epsilon=config.EPISODIC_KERNEL_EPSILON,
+            cluster_distance=config.EPISODIC_CLUSTER_DISTANCE,
+            max_similarity=config.EPISODIC_MAX_SIMILARITY,
+            reward_cap=config.EPISODIC_REWARD_CAP,
+        )
+        print("NGU-style episodic curiosity enabled")
 
     # --- Storage for PPO ---
     obs = torch.zeros((config.PPO_N_STEPS, config.NUM_ENVS) + envs.single_observation_space.shape, 
@@ -164,6 +178,7 @@ if __name__ == "__main__":
     logprobs = torch.zeros((config.PPO_N_STEPS, config.NUM_ENVS), dtype=torch.float32, device=config.DEVICE)
     rewards = torch.zeros((config.PPO_N_STEPS, config.NUM_ENVS), dtype=torch.float32, device=config.DEVICE)
     weighted_intrinsic_rewards = torch.zeros((config.PPO_N_STEPS, config.NUM_ENVS), dtype=torch.float32, device=config.DEVICE)
+    episodic_rewards = torch.zeros((config.PPO_N_STEPS, config.NUM_ENVS), dtype=torch.float32, device=config.DEVICE)
     dones = torch.zeros((config.PPO_N_STEPS, config.NUM_ENVS), dtype=torch.bool, device=config.DEVICE)
     extrinsic_values = torch.zeros((config.PPO_N_STEPS, config.NUM_ENVS), dtype=torch.float32, device=config.DEVICE)
     intrinsic_values = torch.zeros((config.PPO_N_STEPS, config.NUM_ENVS), dtype=torch.float32, device=config.DEVICE)
@@ -248,6 +263,38 @@ if __name__ == "__main__":
             intrinsic_reward_rms.update(intrinsic_reward_raw.detach().cpu().numpy().reshape(-1))
             intrinsic_scale = max(intrinsic_reward_rms.std, 1e-8)
             intrinsic_reward = intrinsic_reward_raw / intrinsic_scale
+
+            lifelong_multiplier = torch.ones_like(intrinsic_reward)
+            if episodic_memory is not None:
+                target_embeddings = unwrap_compiled_module(rnd).target_embedding(
+                    b_rnd_next_obs,
+                    obs_mean=rnd_obs_mean,
+                    obs_std=rnd_obs_std,
+                    clip=config.RND_OBS_NORM_CLIP,
+                )
+                target_embeddings = target_embeddings.detach().cpu().numpy()
+                target_embeddings = target_embeddings.reshape(config.PPO_N_STEPS, config.NUM_ENVS, -1)
+                episode_starts = dones.detach().cpu().numpy()
+                episodic_reward_np = np.zeros((config.PPO_N_STEPS, config.NUM_ENVS), dtype=np.float32)
+
+                for t in range(config.PPO_N_STEPS):
+                    for env_index in range(config.NUM_ENVS):
+                        if episode_starts[t, env_index]:
+                            episodic_memory.reset(env_index)
+                        embedding = target_embeddings[t, env_index]
+                        episodic_reward_np[t, env_index] = episodic_memory.compute_reward(env_index, embedding)
+                        episodic_memory.add(env_index, embedding)
+
+                episodic_rewards.copy_(torch.as_tensor(episodic_reward_np, device=config.DEVICE))
+                lifelong_multiplier = torch.clamp(
+                    1.0 + intrinsic_reward,
+                    min=1.0,
+                    max=config.EPISODIC_RND_CAP,
+                )
+                intrinsic_reward = episodic_rewards * lifelong_multiplier
+            else:
+                episodic_rewards.zero_()
+
             weighted_intrinsic_rewards.copy_(config.RND_INTRINSIC_COEF * intrinsic_reward)
 
             # Combine rewards (you can tune the coefficients)
@@ -446,6 +493,10 @@ if __name__ == "__main__":
         writer.add_scalar("exploration/intrinsic_scaled_max", intrinsic_reward.max().item(), global_step)
         writer.add_scalar("exploration/intrinsic_running_std", intrinsic_scale, global_step)
         writer.add_scalar("exploration/rnd_obs_running_std_mean", float(np.mean(rnd_obs_rms.std)), global_step)
+        writer.add_scalar("exploration/episodic_reward_mean", episodic_rewards.mean().item(), global_step)
+        writer.add_scalar("exploration/lifelong_multiplier_mean", lifelong_multiplier.mean().item(), global_step)
+        if episodic_memory is not None:
+            writer.add_scalar("exploration/episodic_memory_size_mean", episodic_memory.average_size(), global_step)
         writer.add_scalar("exploration/novel_state_fraction",
                           (intrinsic_reward_raw > (intrinsic_reward_rms.mean + intrinsic_reward_rms.std)).float().mean().item(),
                           global_step)

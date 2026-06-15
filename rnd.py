@@ -82,6 +82,13 @@ class RND(nn.Module):
         intrinsic_reward = (target_features - predictor_features).pow(2).mean(dim=1)
         return intrinsic_reward
 
+    def target_embedding(self, observations, obs_mean=None, obs_std=None, clip=5.0):
+        """
+        Return the frozen target-network embedding used by NGU episodic memory.
+        """
+        observations_permuted = self._preprocess_obs(observations, obs_mean=obs_mean, obs_std=obs_std, clip=clip)
+        return self.target(observations_permuted)
+
     def update(self, observations, obs_mean=None, obs_std=None, clip=5.0):
         """
         Calculates the loss for the optimizer step.

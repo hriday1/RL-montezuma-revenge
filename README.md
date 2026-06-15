@@ -100,6 +100,8 @@ Key scalars to pin in the TensorBoard UI (smoothing ~0.6):
 | `charts/episodic_length` | Monotonically growing — agent surviving longer |
 | `rewards/int_reward_rms_var` | Small but **non-zero** throughout (old bug: flat at 0) |
 | `rewards/intrinsic_mean_norm` | 0.005–0.1 range, drifts down as RND learns the distribution |
+| `exploration/episodic_reward_mean` | Non-zero only when `USE_EPISODIC_CURIOSITY=True`; falls as same-episode states repeat |
+| `exploration/lifelong_multiplier_mean` | NGU lifelong multiplier from RND, clipped by `EPISODIC_RND_CAP` |
 | `losses/rnd_loss` | Downward trend, never hits 0 |
 | `losses/value_loss_ext` / `losses/value_loss_int` | Two separate lines; ext spikes when reward first discovered |
 | `losses/entropy` | Starts at `ln 18 ≈ 2.89`; stays > 1.0 for at least a few M steps |

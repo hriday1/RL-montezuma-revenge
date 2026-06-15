@@ -24,7 +24,9 @@ All hyperparameters live here. Key groups:
 - **NGU episodic curiosity (optional)**: `USE_EPISODIC_CURIOSITY`,
   `EPISODIC_MEMORY_SIZE`, `EPISODIC_K`, `EPISODIC_KERNEL_EPSILON`,
   `EPISODIC_CLUSTER_DISTANCE`, `EPISODIC_MAX_SIMILARITY`,
-  `EPISODIC_RND_CAP`. All match Badia et al. 2020 §2.2 defaults.
+  `EPISODIC_REWARD_CAP`, `EPISODIC_RND_CAP`. The implementation follows
+  Badia et al. 2020 §2.2, with memory size kept configurable for local
+  CPU/RAM budgets.
 - **Logging / saving**: `LOG_DIR`, `VIDEO_DIR`, `MODEL_PATH`.
 
 Every non-obvious default has an inline citation pointing to the
@@ -102,10 +104,12 @@ of the discounted intrinsic returns.
 
 ## `episodic_memory.py` (new, optional)
 
-Simplified NGU episodic novelty module (Badia et al. 2020 §2). Per-env
-ring buffer of frozen RND-target embeddings; k-NN pseudo-count with
-the inverse kernel `K(x, y) = c / (d² / d_m² + c)`. Combined with the
-lifelong RND bonus via Eq. (1):
+Simplified NGU episodic novelty module (Badia et al. 2020 §2). It keeps
+a per-env ring buffer of frozen RND-target embeddings for the current
+episode, resets that memory on each episode boundary, and computes a
+k-NN pseudo-count with the inverse kernel `K(x, y) = c / (d² / d_m² + c)`.
+The resulting episodic reward is combined with the lifelong RND bonus via
+NGU Eq. (1):
 
     r_i = r_episodic · clip(1 + r_lifelong, 1, L)
 
@@ -203,6 +207,17 @@ at zero, confirming the normaliser fix held all the way through.
 The normalised curiosity bonus actually delivered to the critic.
 Should be small (≈ 0.005–0.1) but non-zero. Drops naturally as RND
 learns the visited state distribution.
+
+#### `exploration/episodic_reward_mean`
+Only active when `USE_EPISODIC_CURIOSITY=True`. This is the NGU
+same-episode novelty term before the lifelong RND multiplier is applied.
+It is high for embeddings far from the current episode memory and lower
+when the agent loops through already-visited states.
+
+#### `exploration/lifelong_multiplier_mean`
+The clipped RND-based multiplier from NGU Eq. (1). It boosts episodic
+novelty for states that are also globally unfamiliar and is capped by
+`EPISODIC_RND_CAP`.
 
 #### `rewards/obs_rms_mean`
 Mean pixel value tracked by the observation normaliser. Essentially

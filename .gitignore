@@ -2,6 +2,8 @@
 # Python cache and virtual environments
 /venv/
 /.venv/
+/venv*/
+/.venv*/
 __pycache__/
 *.py[cod]
 
@@ -15,6 +17,7 @@ Thumbs.db
 .python-version
 .vscode/
 .idea/
+/.claude/
 
 # Local backup directories from in-place file swaps
 /_pre_*_backup/

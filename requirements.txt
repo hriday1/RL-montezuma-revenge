@@ -7,3 +7,5 @@ imageio-ffmpeg
 tensorboard
 opencv-python
 psutil
+pandas
+matplotlib
